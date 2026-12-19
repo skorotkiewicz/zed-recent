@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Pick a recently opened Zed workspace with fzf."""
+
+import argparse
+from contextlib import closing
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+
+def read_workspaces(database):
+    uri = database.expanduser().absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        return db.execute("""
+            SELECT timestamp, paths
+            FROM workspaces
+            WHERE remote_connection_id IS NULL AND paths <> ''
+            ORDER BY timestamp DESC, workspace_id DESC
+        """).fetchall()
+
+
+def display(text):
+    # Keep control characters out of the terminal and fzf's row delimiters.
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def main():
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="print history without fzf")
+    parser.add_argument("--database", type=Path,
+                        default=data_home / "zed/db/0-stable/db.sqlite",
+                        help="read history from a different Zed workspace database")
+    args = parser.parse_args()
+
+    workspaces = []
+    for timestamp, stored in read_workspaces(args.database):
+        paths = tuple(filter(None, stored.split("\n")))
+        if not paths or not all(os.path.isabs(path) for path in paths):
+            continue
+        label = f"{timestamp[:16]}  " + " + ".join(map(display, paths))
+        if not all(os.path.exists(path) for path in paths):
+            label += "  [missing]"
+        workspaces.append((paths, label))
+
+    if args.list:
+        for _, label in workspaces:
+            print(label)
+        return 0
+    if not workspaces:
+        print("zed-recent: no local workspace history found", file=sys.stderr)
+        return 0
+
+    fzf = shutil.which("fzf")
+    zed = shutil.which("zed") or shutil.which("zeditor")
+    if not fzf or not zed:
+        raise ValueError(f"command not found: {'fzf' if not fzf else 'zed or zeditor'}")
+
+    rows = "".join(f"{i}\t{label}\n" for i, (_, label) in enumerate(workspaces))
+    choice = subprocess.run(
+        [fzf, "--no-sort", "--no-multi", "--delimiter=\t", "--with-nth=2..",
+         "--height=60%", "--layout=reverse", "--prompt=Zed project> "],
+        input=rows, stdout=subprocess.PIPE, text=True,
+    )
+    if choice.returncode in (1, 130) or (choice.returncode == 0 and not choice.stdout):
+        return 0
+    if choice.returncode:
+        return choice.returncode
+
+    selected = choice.stdout.splitlines()[-1].partition("\t")[0]
+    if not selected.isdecimal() or int(selected) >= len(workspaces):
+        raise ValueError("could not read the selected workspace from fzf")
+    paths, _ = workspaces[int(selected)]
+    missing = [display(path) for path in paths if not os.path.exists(path)]
+    if missing:
+        raise ValueError("workspace path no longer exists: " + ", ".join(missing))
+    return subprocess.call([zed, "--", *paths])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, sqlite3.Error, ValueError) as error:
+        sys.exit(f"zed-recent: {error}")
+    except KeyboardInterrupt:
+        sys.exit(0)
